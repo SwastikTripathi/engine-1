@@ -250,7 +250,6 @@ export class Collider extends Component {
     this._dirtyFlags &= ColliderDirtyFlags.Geometry;
     const transform = this.entity.transform;
     const full = !this._attachedActor || (flags & ColliderDirtyFlags.Ownership) !== 0;
-    if (full) void transform.worldMatrix;
     // onDisable can query a shape before the reparenting notification reaches it.
     const active = this.entity._isActiveInScene;
     const body = full || !active ? this._findRigidbody() : this._attachedBody;
@@ -264,6 +263,8 @@ export class Collider extends Component {
           `${this.constructor.name}: this geometry cannot belong to a non-kinematic Rigidbody, it is excluded from simulation until the Rigidbody is kinematic.`
         );
       }
+      // Rejection skips the world scale read that normally re-arms reparenting notifications.
+      void transform.worldMatrix;
       return this._detach();
     }
     this._rejectedBodyId = 0;
@@ -281,10 +282,10 @@ export class Collider extends Component {
     let actor = attachedActor;
     if (body) actor ??= body._getNativeActor();
     else if (full || flags & ColliderDirtyFlags.ActorPose) actor = this._syncStaticActor(transform);
-    if (full) this._unwatchAncestors();
-    if (!actor || (syncPose && !this._syncShapePose(shape, body, full))) {
+    if (full) this._clearStaleAncestors(body?.entity);
+    if (!actor || (syncPose && !this._syncShapePose(shape, body))) {
       // After detaching, world changes must notify us when the invalid pose recovers.
-      if (!full) void transform.worldMatrix;
+      void transform.worldMatrix;
       this._detach();
     } else if (!attachedActor) {
       actor.addShape(shape);
@@ -304,7 +305,7 @@ export class Collider extends Component {
    * @internal
    */
   _detach(): void {
-    this._unwatchAncestors();
+    this._clearStaleAncestors();
     const actor = this._attachedActor;
     if (actor) {
       actor.removeShape(this._native!);
@@ -335,7 +336,7 @@ export class Collider extends Component {
    * @internal
    */
   _onBodyDestroyed(): void {
-    this._unwatchAncestors();
+    this._clearStaleAncestors();
     this._attachedActor = null;
     this._attachedBody = null;
     this._markDirty(ColliderDirtyFlags.Ownership);
@@ -484,18 +485,25 @@ export class Collider extends Component {
     return actor;
   }
 
-  private _unwatchAncestors(): void {
+  private _clearStaleAncestors(actor?: Entity): void {
     const watched = this._watchedAncestors;
     if (!watched) return;
     if (Array.isArray(watched)) {
+      if (actor) {
+        let parent = this.entity.parent;
+        let i = 0;
+        while (i < watched.length && parent === watched[i]) parent = watched[i++].parent;
+        if (i === watched.length && parent === actor) return;
+      }
       for (let i = 0; i < watched.length; i++) watched[i]._updateFlagManager.removeListener(this._onPoseChanged);
     } else {
+      if (actor && watched === this.entity.parent && watched.parent === actor) return;
       watched._updateFlagManager.removeListener(this._onPoseChanged);
     }
     this._watchedAncestors = null;
   }
 
-  private _syncShapePose(shape: IPhysicsShape, body: Rigidbody | null, full: boolean): boolean {
+  private _syncShapePose(shape: IPhysicsShape, body: Rigidbody | null): boolean {
     const entity = this.entity;
     const actorEntity = body?.entity ?? entity;
     const position = Collider._tempPosition.copyFrom(this._center);
@@ -504,9 +512,10 @@ export class Collider extends Component {
       ? Collider._tempRotation.copyFrom(localRotation)
       : Collider._tempRotation.set(0, 0, 0, 1);
     // Carry the local center through the same transforms as a child placed at that point.
+    const subscribe = !this._watchedAncestors;
     let current = entity;
     while (current !== actorEntity) {
-      if (full && current !== entity) {
+      if (subscribe && current !== entity) {
         current._updateFlagManager.addListener(this._onPoseChanged);
         const watched = this._watchedAncestors;
         if (!watched) this._watchedAncestors = current;
